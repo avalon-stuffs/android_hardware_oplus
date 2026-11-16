@@ -1,4 +1,5 @@
 allow hal_power_default vendor_latency_device:chr_file rw_file_perms;
+allow hal_power_default self:capability sys_nice;
 
 # ADPF: allow the power HAL to set scheduling attributes on hint session threads
 allow hal_power_default { appdomain surfaceflinger system_server }:process setsched;
