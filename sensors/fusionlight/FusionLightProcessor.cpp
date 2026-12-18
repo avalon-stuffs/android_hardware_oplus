@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <deque>
 #include <optional>
 #include <utility>
@@ -337,8 +338,17 @@ std::optional<CwbSample> SelectScreenSample(std::chrono::nanoseconds event_time,
 // framework's debounce can drop it.
 // In the dark this sensor reads 0 or about 2-3 lux depending on what the screen shows, so from
 // 2 lux or less a drop only counts once the lux of the last 10 s sums to sqrt(2) or less.
+// Not stock: the screen leaks into this sensor, up to about 48 lux at DBV 3035 with a white
+// screen on infiniti, and neither stock nor this profile compensates for it. When a device sets
+// the leak properties, a rise only counts by what is left after the most the screen could add at
+// the current DBV, so bright content can't raise the brightness and feed itself.
 class StabilityFilter {
   public:
+    void configureScreenLeak(float lux_at_ref, int32_t ref_dbv) {
+        leak_lux_at_ref_ = ref_dbv > 0 ? std::max(lux_at_ref, 0.0f) : 0.0f;
+        leak_ref_dbv_ = ref_dbv;
+    }
+
     void reset() {
         window_.clear();
         window_sum_ = 0.0;
@@ -348,7 +358,7 @@ class StabilityFilter {
         zero_since_.reset();
     }
 
-    float next(float lux, int64_t timestamp) {
+    float next(float lux, int64_t timestamp, int32_t dbv) {
         if (!std::isfinite(lux)) {
             return lux;
         }
@@ -392,7 +402,8 @@ class StabilityFilter {
         const float base = *reported_;
         const bool may_drop = base > kWeakLightLux || window_sum_ <= kWeakLightSumLux;
         const auto [low, high] = LargeRange(base);
-        if (lux > high || (lux < low && may_drop)) {
+        const float rise_lux = lux - ScreenLeak(dbv);
+        if (rise_lux > high || (lux < low && may_drop)) {
             if (!previous_.has_value()) {
                 previous_ = base;
                 changed_at_ = timestamp;
@@ -404,7 +415,7 @@ class StabilityFilter {
         const float small_high = std::min(
                 std::max(base + width * SmallShare(base, false), kSmallRiseMinLux), high);
         const float small_low = std::max(base - width * SmallShare(base, true), low);
-        const int side = lux > small_high ? 1 : (lux < small_low && may_drop) ? -1 : 0;
+        const int side = rise_lux > small_high ? 1 : (lux < small_low && may_drop) ? -1 : 0;
         if (side != side_) {
             side_ = side;
             since_ = timestamp;
@@ -425,6 +436,15 @@ class StabilityFilter {
     }
 
   private:
+    // Worst case (white screen) leak; it grows about with the square of DBV.
+    float ScreenLeak(int32_t dbv) const {
+        if (leak_lux_at_ref_ <= 0.0f || dbv <= 0) {
+            return 0.0f;
+        }
+        const float ratio = static_cast<float>(dbv) / static_cast<float>(leak_ref_dbv_);
+        return leak_lux_at_ref_ * ratio * ratio;
+    }
+
     float report(float lux) {
         reported_ = lux;
         side_ = 0;
@@ -482,6 +502,8 @@ class StabilityFilter {
     int64_t since_ = 0;
     double run_sum_ = 0.0;
     int run_count_ = 0;
+    float leak_lux_at_ref_ = 0.0f;
+    int32_t leak_ref_dbv_ = 0;
 };
 
 class LuxMedianFilter {
@@ -566,7 +588,8 @@ struct FusionLightProcessor::SharedState {
     void enqueueDeliveryLocked(Event event) {
         if (event.sensorType == SensorType::LIGHT) {
             event.u.scalar = lux_filter.next(event.u.scalar, event.timestamp);
-            event.u.scalar = stability.next(event.u.scalar, event.timestamp);
+            event.u.scalar = stability.next(event.u.scalar, event.timestamp,
+                                            static_cast<int32_t>(event.u.data[3]));
         }
         delivery.push_back(std::move(event));
     }
@@ -714,6 +737,14 @@ bool FusionLightProcessor::initializeLocked() {
         view_calibration = LoadViewCalibration(*config);
     }
     sampler_.setConfig(config->cwb);
+    const float leak_lux = std::strtof(
+            android::base::GetProperty("ro.vendor.oplus.sensor.fusionlight_leak_lux", "0").c_str(),
+            nullptr);
+    const int32_t leak_dbv =
+            android::base::GetIntProperty("ro.vendor.oplus.sensor.fusionlight_leak_dbv", 0);
+    if (leak_lux > 0.0f && leak_dbv > 0) {
+        LOG(INFO) << "FusionLight screen leak: " << leak_lux << " lux at DBV " << leak_dbv;
+    }
     if (config->lux_filter_num > 0) {
         LOG(INFO) << "FusionLight lux median filter: num=" << config->lux_filter_num
                   << " index=" << config->lux_filter_index
@@ -723,6 +754,7 @@ bool FusionLightProcessor::initializeLocked() {
         std::lock_guard lock(state_->mutex);
         state_->lux_filter.configure(config->lux_filter_num, config->lux_filter_index,
                                      config->lux_delta_max);
+        state_->stability.configureScreenLeak(leak_lux, leak_dbv);
         state_->config = std::move(*config);
         state_->calibration = std::move(calibration);
         state_->view_calibration = std::move(view_calibration);
