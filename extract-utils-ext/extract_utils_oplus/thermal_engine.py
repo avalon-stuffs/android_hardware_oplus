@@ -24,6 +24,9 @@ from extract_utils.utils import run_cmd_bytes
 
 CHARGER_COOL_DOWN_CONFIG = 'vendor/etc/charger_cool_down.conf'
 THERMAL_ENGINE_CONFIG = 'vendor/etc/thermal-engine.conf'
+THERMAL_ENGINE_PERFORMANCE_CONFIG = (
+    'vendor/etc/thermal-engine-performance.conf'
+)
 THERMAL_CONTROL_CONFIG = (
     'odm/etc/temperature_profile/sys_thermal_control_config.xml'
 )
@@ -278,6 +281,31 @@ def build_levels(
     return levels
 
 
+def override_cpu_limits(
+    levels: list[Level], model: StatusModel, cpu_limits: dict[int, list[int]]
+) -> list[Level]:
+    clr = dict(zip(model.up, model.down))
+    overrides: list[Level] = []
+
+    for temp, limits in sorted(cpu_limits.items()):
+        gpu_limit = NO_LIMIT
+        for level in levels:
+            if level.temp <= temp * 1000:
+                gpu_limit = level.limits[-1]
+
+        overrides.append(
+            Level(
+                temp * 1000,
+                clr.get(temp, temp - 1) * 1000,
+                [*limits, gpu_limit],
+            )
+        )
+
+    return overrides + [
+        level for level in levels if level.temp > overrides[-1].temp
+    ]
+
+
 def build_charge_levels(
     control: ControlConfig, model: StatusModel
 ) -> list[Level]:
@@ -345,6 +373,7 @@ def generate_thermal_engine_config(
     project_name: str | None = None,
     min_temp: int = MIN_TEMP,
     cpu_limit: str = CPU_LIMIT,
+    cpu_limits: dict[int, list[int]] | None = None,
 ) -> str:
     control, sensors, model = read_thermal_inputs(
         control_config_path,
@@ -357,6 +386,8 @@ def generate_thermal_engine_config(
     levels = build_levels(control, model, min_temp)
     if not levels:
         raise ValueError(f'No thermal levels in {control_config_path}')
+    if cpu_limits:
+        levels = override_cpu_limits(levels, model, cpu_limits)
 
     devices = [f'cpu-cluster{c}' for c in range(control.clusters)] + ['gpu']
     actions = '+'.join(devices)
@@ -449,6 +480,7 @@ def add_generated_thermal_engine_config(
     horae_target_config: str = HORAE_TARGET_CONFIG,
     min_temp: int = MIN_TEMP,
     cpu_limit: str = CPU_LIMIT,
+    performance_cpu_limits: dict[int, list[int]] | None = None,
 ) -> GeneratedProprietaryFile:
     """
     Generate /vendor/etc/thermal-engine.conf out of the stock
@@ -466,6 +498,10 @@ def add_generated_thermal_engine_config(
     (degrees C) get no level, so no limits are applied until the shell
     temperature reaches it. cpu_limit selects the CPU limit attribute of the
     thermal_cpulevel levels, maxCpuFreq (sustained) or boostCeiling.
+
+    performance_cpu_limits maps shell temperatures (degrees C) to the limits
+    of each CPU cluster. If set, /vendor/etc/thermal-engine-performance.conf
+    is generated too, with these in place of all levels up to the last one.
     """
 
     def fix_file_list(file_list: FileList):
@@ -477,6 +513,10 @@ def add_generated_thermal_engine_config(
                 THERMAL_ENGINE_CONFIG,
             ]
         )
+        if performance_cpu_limits:
+            file_list.add_from_lines(
+                [f'{THERMAL_ENGINE_CONFIG}:{THERMAL_ENGINE_PERFORMANCE_CONFIG}']
+            )
 
     def decrypt_control_config_file(file_path: str):
         with open(file_path, 'rb') as f:
@@ -520,6 +560,9 @@ def add_generated_thermal_engine_config(
             project_name,
             min_temp,
             cpu_limit,
+            performance_cpu_limits
+            if file.dst == THERMAL_ENGINE_PERFORMANCE_CONFIG
+            else None,
         ).strip()
 
         with open(file_path, 'w', encoding='utf-8') as f:
@@ -540,6 +583,7 @@ def add_generated_thermal_engine_config(
         (THERMAL_CONTROL_CONFIG, decrypt_fn),
         (CHARGER_COOL_DOWN_CONFIG, generate_charger_cool_down_fn),
         (THERMAL_ENGINE_CONFIG, generate_fn),
+        (THERMAL_ENGINE_PERFORMANCE_CONFIG, generate_fn),
     ]:
         fixup = blob_fixup().call(fn, need_tmp_dir=False)
         if file_dst in module.blob_fixups:
