@@ -10,6 +10,7 @@
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/parseint.h>
+#include <android-base/properties.h>
 #include <android-base/strings.h>
 #include <android/binder_manager.h>
 
@@ -26,6 +27,7 @@
 #include <vector>
 
 using aidl::vendor::oplus::hardware::charger::ICharger;
+using android::base::GetBoolProperty;
 using android::base::ParseInt;
 using android::base::ReadFileToString;
 using android::base::Split;
@@ -40,6 +42,8 @@ constexpr char kConfigPath[] = "/vendor/etc/charger_cool_down.conf";
 constexpr char kThermalClassPath[] = "/sys/class/thermal";
 // Stock passes the foreground package, which the kernel only tracks.
 constexpr char kPackageName[] = "android";
+constexpr char kRapidChargingProp[] = "vendor.powerhal.rapid_charging";
+constexpr int kRapidChargingMinTemp = 35000;
 constexpr auto kPollInterval = std::chrono::seconds(3);
 
 struct Config {
@@ -164,11 +168,20 @@ class ChargerCoolDown {
             index_ = -1;
         } else if (auto temp = readTemperature()) {
             const int count = config_.levels.size();
+            const int minTemp = GetBoolProperty(kRapidChargingProp, false) ? kRapidChargingMinTemp
+                                                                           : 0;
+            int minIndex = 0;
+            while (minIndex < count && config_.thresholds[minIndex] < minTemp) {
+                minIndex++;
+            }
             while (index_ + 1 < count && *temp >= config_.thresholds[index_ + 1]) {
                 index_++;
             }
-            while (index_ >= 0 && *temp < config_.thresholdsClr[index_]) {
+            while (index_ >= minIndex && *temp < config_.thresholdsClr[index_]) {
                 index_--;
+            }
+            if (index_ < minIndex) {
+                index_ = -1;
             }
         }
 
